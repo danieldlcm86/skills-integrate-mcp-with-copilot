@@ -5,19 +5,131 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
+import logging
 import os
 from pathlib import Path
+import secrets
+import time
+
+from .teacher_auth import (
+    create_session_token,
+    load_teacher_credentials,
+    verify_password,
+    verify_session_token,
+)
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+logger = logging.getLogger(__name__)
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
+
+credentials_path = Path(os.environ.get(
+    "TEACHER_CREDENTIALS_FILE", current_dir / "teacher_credentials.json"
+))
+teacher_credentials = load_teacher_credentials(credentials_path)
+if not teacher_credentials:
+    logger.warning(
+        "No teacher credentials configured; create an account with "
+        "'python -m src.manage_teachers add <username>'."
+    )
+
+session_secret = os.environ.get("SESSION_SECRET")
+if session_secret:
+    session_secret_bytes = session_secret.encode("utf-8")
+    if len(session_secret_bytes) < 32:
+        raise ValueError("SESSION_SECRET must contain at least 32 bytes")
+else:
+    session_secret_bytes = secrets.token_bytes(32)
+    logger.warning(
+        "SESSION_SECRET is unset; teacher sessions will be invalidated "
+        "whenever the application restarts."
+    )
+
+secure_cookie = os.environ.get("COOKIE_SECURE", "").lower() in {
+    "1", "true", "yes", "on"
+}
+session_cookie_name = "teacher_session"
+session_duration_seconds = 8 * 60 * 60
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+dummy_credentials = {
+    # Keep unknown usernames on the same PBKDF2 verification path as real users.
+    "salt": "30313233343536373839616263646566",
+    "password_hash": (
+        "5f2c6e4b7f4e3d3f0b37c88ba9e8e12"
+        "6cb4a9fb0fef7f6e8f4e43b5f25a7d91"
+    ),
+}
+
+
+def authenticated_teacher(request: Request) -> str | None:
+    token = request.cookies.get(session_cookie_name)
+    if not token:
+        return None
+
+    username = verify_session_token(token, session_secret_bytes)
+    if username not in teacher_credentials:
+        return None
+    return username
+
+
+def require_teacher(request: Request) -> str:
+    username = authenticated_teacher(request)
+    if username is None:
+        raise HTTPException(status_code=401, detail="Teacher login required")
+    return username
+
+
+@app.post("/auth/login")
+def login(credentials: LoginRequest, response: Response):
+    stored_credentials = teacher_credentials.get(credentials.username)
+    if not verify_password(
+        credentials.password, stored_credentials or dummy_credentials
+    ) or stored_credentials is None:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    expires_at = int(time.time()) + session_duration_seconds
+    response.set_cookie(
+        key=session_cookie_name,
+        value=create_session_token(
+            credentials.username, expires_at, session_secret_bytes
+        ),
+        max_age=session_duration_seconds,
+        httponly=True,
+        secure=secure_cookie,
+        samesite="strict",
+        path="/",
+    )
+    return {"authenticated": True, "username": credentials.username}
+
+
+@app.post("/auth/logout")
+def logout(response: Response):
+    response.delete_cookie(
+        key=session_cookie_name, httponly=True, secure=secure_cookie,
+        samesite="strict", path="/"
+    )
+    return {"authenticated": False}
+
+
+@app.get("/auth/status")
+def get_auth_status(request: Request):
+    username = authenticated_teacher(request)
+    return {"authenticated": username is not None, "username": username}
+
 
 # In-memory activity database
 activities = {
@@ -89,8 +201,10 @@ def get_activities():
 
 
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(activity_name: str, email: str, request: Request):
     """Sign up a student for an activity"""
+    require_teacher(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,8 +225,10 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(activity_name: str, email: str, request: Request):
     """Unregister a student from an activity"""
+    require_teacher(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
